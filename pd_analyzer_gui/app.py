@@ -23,6 +23,7 @@ def main(argv: list[str] | None = None) -> int:
     from PySide6.QtWidgets import QApplication
 
     from .main_window import MainWindow
+    from .ui_translation import install_chinese_ui
 
     args = parse_args(list(sys.argv[1:] if argv is None else argv))
     app = QApplication(sys.argv[:1])
@@ -30,6 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     app.setOrganizationName("PD Analyzer")
     app.setStyle("Fusion")
     app.setFont(QFont("Microsoft YaHei UI", 10))
+    install_chinese_ui(app)  # before MainWindow: menu texts resolve at build time
     window = MainWindow(args.capture)
     geometry = window.settings.value("windowGeometry")
     if geometry:

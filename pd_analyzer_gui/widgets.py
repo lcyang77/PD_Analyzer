@@ -121,6 +121,23 @@ class PacketDetailWidget(QWidget):
         return str(value)
 
 
+class TimeAxisViewBox(pg.ViewBox):
+    """ViewBox whose rectangle zoom follows the mouse-enabled axes.
+
+    The stock implementation always rescales both axes; with the Y mouse
+    disabled that would freeze the Y range on whatever the rubber band
+    covered, so restrict the zoom to the time axis instead.
+    """
+
+    def showAxRect(self, ax: Any, **kwargs: Any) -> None:
+        if self.state["mouseEnabled"][1]:
+            super().showAxRect(ax, **kwargs)
+            return
+        ax = ax.normalized()
+        self.setRange(xRange=(ax.left(), ax.right()), padding=0, **kwargs)
+        self.sigRangeChangedManually.emit(self.state["mouseEnabled"])
+
+
 class WaveformWidget(QWidget):
     time_selected = Signal(float)
 
@@ -158,10 +175,14 @@ class WaveformWidget(QWidget):
         self.cursors: list[pg.InfiniteLine] = []
         self._visible_plots: list[pg.PlotItem] = []
         for row, (label, unit, stretch, series) in enumerate(self.CHANNEL_ROWS):
-            plot = pg.PlotItem()
+            plot = pg.PlotItem(viewBox=TimeAxisViewBox())
             plot.showGrid(x=True, y=True, alpha=0.18)
             plot.setClipToView(True)
             plot.setDownsampling(auto=True, mode="peak")
+            # Wheel/drag zoom and pan act on the time axis only; the Y range
+            # keeps auto-fitting whatever data is visible in that window.
+            plot.setMouseEnabled(x=True, y=False)
+            plot.setAutoVisible(y=True)
             plot.setLabel("left", label, units=unit)
             plot.setLabel("bottom", "抓包相对时间", units="s")
             if len(series) > 1:

@@ -1,5 +1,7 @@
 # PD Analyzer - USB-PD 中文分析器
 
+> 项目构建指令： .\build_windows.ps1
+
 这个项目用于解析 USB-PD 抓包工具导出的 SQLite 数据库，以及功率计导出的曲线 CSV（`ElapsedTime,Unix,VBUS,IBUS,DP,DM,CC1,CC2,TEMP,CHARGE,ENERGY,PWR` 格式）。现在同时提供中文桌面 GUI 和兼容原有用法的命令行工具，并能生成 Markdown、JSON、Raw JSON 和 CSV 报告。
 
 解析内核和命令行入口仍是根目录下的 `parse_pd_sqlite.py`，功率计 CSV 解析内核是 `parse_pd_csv.py`，两者都只依赖 Python 标准库。桌面端位于 `pd_analyzer_gui`，使用 PySide6、pyqtgraph 和 NumPy。
@@ -12,13 +14,14 @@
 - 功率计曲线 CSV：自动识别表头、跳过坏行，并给出充电量/能量/温度等中文结论。
 - 中文概览、消息统计和自动分析结论。
 - VBUS、IBUS、功率、CC1、CC2 联动波形；CSV 含 D+/D− 与温度时自动追加对应波形行。
-- 自动降采样、缩放、平移、游标和 PD 关键事件标记。
+- 自动降采样、缩放、平移、游标和 PD 关键事件标记；缩放和平移只作用于时间轴，纵轴自动适配当前可见数据。
 - 协议包搜索、类别筛选和一键隐藏 GoodCRC。
 - 包列表与波形双向定位。
 - 分层查看分析仪封装、PD Header、PDO/RDO、EPR 和原始 Hex。
 - 可选时间区间加载。
 - 一键导出 Markdown、JSON、CSV、曲线索引和波形截图。
 - 文件拖放、最近文件和后台加载，长抓包不会阻塞主界面。
+- 界面全中文：波形右键菜单、坐标轴/绘图选项面板、导出对话框以及 Qt 标准控件菜单（复制/粘贴、消息框按钮等）均已汉化。
 
 首次安装建议使用项目专用虚拟环境：
 
