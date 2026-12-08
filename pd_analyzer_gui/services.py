@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
@@ -204,7 +206,8 @@ def load_capture(path: Path, time_range: core.TimeRange = None) -> CaptureDocume
         return load_csv_capture(path, time_range)
     schema = inspect_database(path)
     try:
-        analysis = core.load_analysis(path, time_range)
+        # A timestamp copied from the table must select the same SQLite REAL at either boundary.
+        analysis = core.load_analysis(path, time_range, exact_packet_times=True)
         curves = load_curves(path, time_range)
     except (sqlite3.Error, TypeError, ValueError) as exc:
         raise CaptureError(f"解析抓包失败：{exc}") from exc
@@ -343,6 +346,63 @@ def build_chinese_findings(document: CaptureDocument) -> list[str]:
             f"检测到 {len(incomplete)} 个扩展消息中间分块；完整性需结合其后分块判断。"
         )
     return findings
+
+
+def export_sqlite_clip(
+    path: Path, destination: Path, time_range: core.TimeRange | None = None
+) -> Path:
+    """Write a standalone capture directly from the original SQLite rows."""
+    path = path.expanduser().resolve()
+    destination = destination.expanduser().resolve()
+    if path == destination or (destination.exists() and path.samefile(destination)):
+        raise CaptureError("请选择其他文件名，以免覆盖原始抓包。")
+    if not _is_sqlite_file(path):
+        raise CaptureError("截取功能需要 SQLite 抓包文件。")
+    time_range = core.normalize_time_range(*(time_range or (None, None)))
+    where, params = core.time_range_where(time_range)
+
+    with TemporaryDirectory(dir=destination.parent, prefix=".pd-clip-") as directory:
+        staged = Path(directory) / "clip.sqlite"
+        with closing(sqlite3.connect(staged.as_uri(), uri=True)) as conn, conn:
+            conn.execute("attach database ? as capture", (path.as_uri() + "?mode=ro",))
+            conn.execute("begin")  # Read both capture tables from one snapshot.
+            tables = conn.execute(
+                "select name, sql from capture.sqlite_schema where type='table' "
+                "and name in ('pd_chart', 'pd_table', 'pd_table_key')"
+            ).fetchall()
+            matched = 0
+            for table, create_sql in tables:
+                conn.execute(create_sql)
+                columns = core.table_columns(conn, table)
+                is_data = table in {"pd_chart", "pd_table"}
+                # The standard key table has no timestamp or defined packet reference.
+                if is_data or time_range is None or "time" in (col.lower() for col in columns):
+                    fields = ", ".join(core.quote_identifier(col) for col in columns)
+                    if is_data:
+                        fields = "rowid, " + fields  # Tie-breaker for identical timestamps.
+                    inserted = conn.execute(
+                        f"insert into main.{table} ({fields}) "
+                        f"select {fields} from capture.{table} where {where}", params
+                    ).rowcount
+                    if is_data:
+                        matched += inserted
+                for (index_sql,) in conn.execute(
+                    "select sql from capture.sqlite_schema "
+                    "where type='index' and tbl_name=? and sql is not null", (table,)
+                ):
+                    conn.execute(index_sql)
+            if not matched:
+                raise CaptureError("所选时间范围内没有协议包或曲线采样，请调整起止时间。")
+            for pragma in ("application_id", "user_version"):
+                value = conn.execute(f"pragma capture.{pragma}").fetchone()[0]
+                conn.execute(f"pragma main.{pragma} = {value}")
+
+        # Publish only after commit and close. Old SQLite journals could otherwise
+        # be replayed against the new database after replacement.
+        if any(Path(str(destination) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+            raise CaptureError("目标文件带有 SQLite 日志。请关闭正在使用它的程序或另选文件名。")
+        staged.replace(destination)
+    return destination
 
 
 def export_capture(

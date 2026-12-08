@@ -105,7 +105,9 @@ class PacketTableModel(QAbstractTableModel):
         if role == int(Qt.ItemDataRole.DisplayRole):
             if value is None:
                 return "-"
-            if index.column() in {1, 3, 4} and isinstance(value, (int, float)):
+            if index.column() == 1:
+                return str(value).removesuffix(".0")
+            if index.column() in {3, 4} and isinstance(value, (int, float)):
                 return f"{value:.6f}".rstrip("0").rstrip(".")
             if index.column() == 2 and isinstance(value, (int, float)):
                 return f"{value:.3f}".rstrip("0").rstrip(".")

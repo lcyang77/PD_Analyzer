@@ -4,11 +4,14 @@ from typing import Any
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QModelIndex, QPoint, Qt, Signal
+from PySide6.QtGui import QAction, QFont, QKeySequence
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
@@ -20,6 +23,53 @@ from PySide6.QtWidgets import (
 
 from .localization import field_label, message_label, packet_summary_zh
 from .services import CaptureDocument
+
+
+def enable_row_copy(view: QAbstractItemView) -> None:
+    view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+    view.setToolTip("Ctrl+C 复制所选行，右键可复制单个单元格")
+
+    def row_position(index: QModelIndex) -> list[int]:
+        # Sibling row numbers alone do not order fields from different tree branches.
+        path = []
+        while index.isValid():
+            path.append(index.row())
+            index = index.parent()
+        return path[::-1]
+
+    def copy_rows() -> None:
+        rows = sorted(view.selectionModel().selectedRows(), key=row_position)
+        if rows:
+            columns = range(view.model().columnCount())
+            lines = (
+                "\t".join(str(row.siblingAtColumn(col).data() or "") for col in columns)
+                for row in rows
+            )
+            QApplication.clipboard().setText("\n".join(lines))
+
+    copy_action = QAction("复制所选行", view)
+    copy_action.setShortcuts(QKeySequence.StandardKey.Copy)
+    copy_action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+    copy_action.triggered.connect(copy_rows)
+    view.addAction(copy_action)
+
+    menu = QMenu(view)
+    cell_action = menu.addAction("复制单元格")
+    cell_action.triggered.connect(lambda: QApplication.clipboard().setText(cell_action.data()))
+    menu.addAction(copy_action)
+
+    def show_menu(position: QPoint) -> None:
+        index = view.indexAt(position)
+        if not index.isValid():
+            return
+        if not view.selectionModel().isSelected(index):
+            view.setCurrentIndex(index)
+        cell_action.setData(str(index.data() or ""))
+        menu.popup(view.viewport().mapToGlobal(position))
+
+    view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+    view.customContextMenuRequested.connect(show_menu)
 
 
 class PacketDetailWidget(QWidget):
@@ -34,6 +84,10 @@ class PacketDetailWidget(QWidget):
         header_layout = QHBoxLayout()
         self.title = QLabel("请选择一个协议包")
         self.title.setObjectName("detailTitle")
+        self.title.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
         self.locate_button = QPushButton("在波形中定位")
         self.locate_button.setEnabled(False)
         self.locate_button.clicked.connect(self._emit_locate)
@@ -44,6 +98,7 @@ class PacketDetailWidget(QWidget):
         splitter = QSplitter(Qt.Orientation.Vertical)
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["字段", "值"])
+        enable_row_copy(self.tree)
         self.tree.setAlternatingRowColors(True)
         self.tree.setUniformRowHeights(True)
         self.tree.header().setStretchLastSection(True)

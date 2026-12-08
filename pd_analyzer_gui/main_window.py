@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import bisect
+from argparse import ArgumentTypeError
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QItemSelectionModel, QSettings, QThreadPool, Qt, QUrl
+from PySide6.QtCore import QItemSelectionModel, QModelIndex, QSettings, QThreadPool, Qt, QUrl
 from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -39,8 +41,14 @@ import parse_pd_sqlite as core
 from . import __version__
 from .localization import message_label
 from .models import PACKET_ROLE, PacketFilterProxyModel, PacketTableModel
-from .services import CaptureDocument, build_chinese_findings, export_capture, load_capture
-from .widgets import PacketDetailWidget, WaveformWidget
+from .services import (
+    CaptureDocument,
+    build_chinese_findings,
+    export_capture,
+    export_sqlite_clip,
+    load_capture,
+)
+from .widgets import PacketDetailWidget, WaveformWidget, enable_row_copy
 from .workers import FunctionWorker
 
 
@@ -104,6 +112,13 @@ class MainWindow(QMainWindow):
         self.export_action.setEnabled(False)
         self.export_action.triggered.connect(self.choose_export_directory)
 
+        self.export_sqlite_action = QAction("导出区间 SQLite…", self)
+        self.export_sqlite_action.setToolTip(
+            "按填写的起止时间保存一个 SQLite 抓包，留空的一端取文件边界"
+        )
+        self.export_sqlite_action.setEnabled(False)
+        self.export_sqlite_action.triggered.connect(self.choose_sqlite_export)
+
         self.export_image_action = QAction("保存当前波形截图…", self)
         self.export_image_action.setEnabled(False)
         self.export_image_action.triggered.connect(self.save_waveform_image)
@@ -126,6 +141,7 @@ class MainWindow(QMainWindow):
         file_menu.addMenu(self.recent_menu)
         file_menu.addAction(self.reload_action)
         file_menu.addSeparator()
+        file_menu.addAction(self.export_sqlite_action)
         file_menu.addAction(self.export_action)
         file_menu.addAction(self.export_image_action)
         file_menu.addAction(self.open_folder_action)
@@ -156,15 +172,16 @@ class MainWindow(QMainWindow):
         self.end_edit = QLineEdit()
         self.end_edit.setPlaceholderText("结束，例如 8.0")
         self.end_edit.setMaximumWidth(150)
-        apply_range = QPushButton("应用")
-        apply_range.clicked.connect(self.apply_time_range)
-        clear_range = QPushButton("全量")
-        clear_range.clicked.connect(self.clear_time_range)
+        self.apply_range_button = QPushButton("应用")
+        self.apply_range_button.clicked.connect(self.apply_time_range)
+        self.clear_range_button = QPushButton("全量")
+        self.clear_range_button.clicked.connect(self.clear_time_range)
         toolbar.addWidget(self.start_edit)
         toolbar.addWidget(QLabel(" 至 "))
         toolbar.addWidget(self.end_edit)
-        toolbar.addWidget(apply_range)
-        toolbar.addWidget(clear_range)
+        toolbar.addWidget(self.apply_range_button)
+        toolbar.addWidget(self.clear_range_button)
+        toolbar.addAction(self.export_sqlite_action)
         toolbar.addSeparator()
         toolbar.addAction(self.export_action)
 
@@ -261,8 +278,7 @@ class MainWindow(QMainWindow):
         self.packet_table.setModel(self.packet_proxy)
         self.packet_table.setSortingEnabled(True)
         self.packet_table.setAlternatingRowColors(True)
-        self.packet_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.packet_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        enable_row_copy(self.packet_table)
         self.packet_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.packet_table.setWordWrap(False)
         self.packet_table.verticalHeader().setVisible(False)
@@ -271,7 +287,7 @@ class MainWindow(QMainWindow):
         for column, width in enumerate([58, 95, 90, 82, 82, 110, 260, 360, 120]):
             self.packet_table.setColumnWidth(column, width)
         self.packet_table.sortByColumn(1, Qt.SortOrder.AscendingOrder)
-        self.packet_table.selectionModel().selectionChanged.connect(self._packet_selection_changed)
+        self.packet_table.selectionModel().currentRowChanged.connect(self._packet_current_changed)
         self.packet_table.doubleClicked.connect(self._packet_double_clicked)
         splitter.addWidget(self.packet_table)
 
@@ -343,12 +359,20 @@ class MainWindow(QMainWindow):
     def open_database_path(
         self,
         path: Path,
-        time_range: core.TimeRange = None,
+        time_range: core.TimeRange | None = None,
     ) -> None:
         path = path.expanduser().resolve()
-        self._set_busy(True, f"正在只读加载 {path.name}…")
-        worker = FunctionWorker(load_capture, path, time_range)
-        worker.signals.succeeded.connect(self._load_succeeded)
+        self._start_worker(
+            FunctionWorker(load_capture, path, time_range),
+            self._load_succeeded,
+            f"正在只读加载 {path.name}…",
+        )
+
+    def _start_worker(
+        self, worker: FunctionWorker, succeeded: Callable[[object], None], message: str
+    ) -> None:
+        self._set_busy(True, message)
+        worker.signals.succeeded.connect(succeeded)
         worker.signals.failed.connect(self._operation_failed)
         worker.signals.finished.connect(lambda current=worker: self._worker_finished(current))
         self._workers.add(worker)
@@ -363,13 +387,15 @@ class MainWindow(QMainWindow):
             self._operation_failed("后台任务返回了未知结果。", "")
             return
         self.document = result
+        start, end = result.time_range or (None, None)
+        self.start_edit.setText("" if start is None else str(start))
+        self.end_edit.setText("" if end is None else str(end))
         self.packet_model.set_packets(result.analysis.get("packets") or [])
         self.packet_detail.set_packet(None)
         self.waveform.set_document(result)
         self._update_overview(result)
         self._update_filter_count()
-        self.reload_action.setEnabled(True)
-        self.export_action.setEnabled(True)
+        self._set_busy(bool(self._workers))
         self.export_image_action.setEnabled(True)
         self.open_folder_action.setEnabled(True)
         self.setWindowTitle(f"{result.path.name} - PD Analyzer")
@@ -431,6 +457,16 @@ class MainWindow(QMainWindow):
     def _set_busy(self, busy: bool, message: str | None = None) -> None:
         self.progress.setVisible(busy)
         self.open_action.setEnabled(not busy)
+        self.recent_menu.setEnabled(not busy)
+        self.setAcceptDrops(not busy)
+        ready = not busy and self.document is not None
+        self.reload_action.setEnabled(ready)
+        self.export_action.setEnabled(ready)
+        self.export_sqlite_action.setEnabled(ready and self.document.schema.kind == "sqlite")
+        for widget in (
+            self.start_edit, self.end_edit, self.apply_range_button, self.clear_range_button
+        ):
+            widget.setEnabled(not busy)
         if message:
             self.status_label.setText(message)
 
@@ -449,25 +485,58 @@ class MainWindow(QMainWindow):
             dialog.setDetailedText(details)
         dialog.exec()
 
+    def _entered_time_range(self) -> core.TimeRange | None:
+        start_text, end_text = self.start_edit.text().strip(), self.end_edit.text().strip()
+        try:
+            start = core.parse_time_value(start_text) if start_text else None
+            end = core.parse_time_value(end_text) if end_text else None
+            return core.normalize_time_range(start, end)
+        except (ArgumentTypeError, OverflowError) as exc:
+            raise ValueError("请输入有限秒数（如 2.350）、MM:SS.sss 或 HH:MM:SS.sss。") from exc
+        except ValueError as exc:
+            raise ValueError("开始时间不能大于结束时间。") from exc
+
     def apply_time_range(self) -> None:
         if self.document is None:
-            QMessageBox.information(self, "尚未加载", "请先打开一个 SQLite 抓包文件。")
+            QMessageBox.information(self, "尚未加载", "请先打开一个抓包文件。")
             return
         try:
-            start = core.parse_time_value(self.start_edit.text()) if self.start_edit.text().strip() else None
-            end = core.parse_time_value(self.end_edit.text()) if self.end_edit.text().strip() else None
-            if start is not None and end is not None and start > end:
-                raise ValueError("开始时间不能大于结束时间。")
-        except Exception as exc:
+            time_range = self._entered_time_range()
+        except ValueError as exc:
             QMessageBox.warning(self, "时间格式错误", str(exc))
             return
-        self.open_database_path(self.document.path, (start, end))
+        self.open_database_path(self.document.path, time_range)
 
     def clear_time_range(self) -> None:
         self.start_edit.clear()
         self.end_edit.clear()
         if self.document is not None:
             self.open_database_path(self.document.path, None)
+
+    def choose_sqlite_export(self) -> None:
+        if self.document is None or self.document.schema.kind != "sqlite":
+            return
+        try:
+            time_range = self._entered_time_range()
+        except ValueError as exc:
+            QMessageBox.warning(self, "时间格式错误", str(exc))
+            return
+        source = self.document.path
+        stem = core.stem_with_time_range(source.stem, time_range)
+        dialog = QFileDialog(
+            self, "导出区间 SQLite", str(source.parent), "SQLite 抓包 (*.sqlite)"
+        )
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setDefaultSuffix("sqlite")
+        dialog.selectFile(f"{stem}.clip.sqlite")
+        if dialog.exec():
+            destination = Path(dialog.selectedFiles()[0])
+            self._start_worker(
+                FunctionWorker(export_sqlite_clip, source, destination, time_range),
+                self._export_succeeded,
+                "正在写入 SQLite 抓包…",
+            )
+        dialog.deleteLater()
 
     def choose_export_directory(self) -> None:
         if self.document is None:
@@ -478,21 +547,16 @@ class MainWindow(QMainWindow):
             return
         out_dir = Path(directory)
         self.settings.setValue("exportDirectory", str(out_dir))
-        self._set_busy(True, "正在生成 Markdown、JSON 和曲线导出…")
-        worker = FunctionWorker(
-            export_capture,
-            self.document.path,
-            out_dir,
-            self.document.time_range,
+        self._start_worker(
+            FunctionWorker(export_capture, self.document.path, out_dir, self.document.time_range),
+            self._export_succeeded,
+            "正在生成 Markdown、JSON 和曲线导出…",
         )
-        worker.signals.succeeded.connect(self._export_succeeded)
-        worker.signals.failed.connect(self._operation_failed)
-        worker.signals.finished.connect(lambda current=worker: self._worker_finished(current))
-        self._workers.add(worker)
-        self.thread_pool.start(worker)
 
     def _export_succeeded(self, result: object) -> None:
-        paths = list(result) if isinstance(result, list) else []
+        if isinstance(result, Path):
+            result = [result]
+        paths = result if isinstance(result, list) else []
         self.status_label.setText(f"已导出 {len(paths)} 个文件")
         QMessageBox.information(
             self,
@@ -519,22 +583,16 @@ class MainWindow(QMainWindow):
         if self.document is not None:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.document.path.parent)))
 
-    def _packet_selection_changed(self) -> None:
-        rows = self.packet_table.selectionModel().selectedRows()
-        if not rows:
-            self.packet_detail.set_packet(None)
-            return
-        packet = self.packet_proxy.data(rows[0], PACKET_ROLE)
+    def _packet_current_changed(self, current: QModelIndex) -> None:
+        packet = current.data(PACKET_ROLE)
         self.packet_detail.set_packet(packet)
         if packet:
             self.waveform.set_cursor(float(packet.get("time_s") or 0.0))
 
-    def _packet_double_clicked(self) -> None:
-        rows = self.packet_table.selectionModel().selectedRows()
-        if rows:
-            packet = self.packet_proxy.data(rows[0], PACKET_ROLE)
-            if packet:
-                self.locate_time(float(packet.get("time_s") or 0.0))
+    def _packet_double_clicked(self, index: QModelIndex) -> None:
+        packet = index.data(PACKET_ROLE)
+        if packet:
+            self.locate_time(float(packet.get("time_s") or 0.0))
 
     def locate_time(self, time_s: float) -> None:
         self.tabs.setCurrentWidget(self.waveform)
@@ -554,7 +612,7 @@ class MainWindow(QMainWindow):
         source_index = self.packet_model.index(source_row, 0)
         proxy_index = self.packet_proxy.mapFromSource(source_index)
         if proxy_index.isValid():
-            self.packet_table.selectionModel().select(
+            self.packet_table.selectionModel().setCurrentIndex(
                 proxy_index,
                 QItemSelectionModel.SelectionFlag.ClearAndSelect
                 | QItemSelectionModel.SelectionFlag.Rows,

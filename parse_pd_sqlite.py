@@ -288,9 +288,9 @@ def normalize_time_range(start_s: float | None, end_s: float | None) -> TimeRang
         return None
     for label, value in (("--start-time", start_s), ("--end-time", end_s)):
         if value is not None and not math.isfinite(value):
-            raise SystemExit(f"{label} must be a finite number of seconds.")
+            raise ValueError(f"{label} must be a finite number of seconds.")
     if start_s is not None and end_s is not None and start_s > end_s:
-        raise SystemExit("--start-time must be less than or equal to --end-time.")
+        raise ValueError("--start-time must be less than or equal to --end-time.")
     return (start_s, end_s)
 
 
@@ -352,7 +352,10 @@ def time_range_label(time_range: TimeRange | None) -> str:
 def filename_time_part(value: float | None, fallback: str) -> str:
     if value is None:
         return fallback
-    return f"{value:g}".replace("-", "m").replace(".", "p")
+    part = f"{value:g}"
+    if float(part) != value:
+        part = str(value)
+    return part.replace("-", "m").replace(".", "p")
 
 
 def stem_with_time_range(stem: str, time_range: TimeRange | None) -> str:
@@ -2018,6 +2021,8 @@ def chart_summary(
 def decode_packets(
     conn: sqlite3.Connection,
     time_range: TimeRange | None = None,
+    *,
+    exact_packet_times: bool = False,
 ) -> list[dict[str, Any]]:
     if not table_exists(conn, "pd_table"):
         return []
@@ -2079,7 +2084,7 @@ def decode_packets(
         packet: dict[str, Any] = {
             "index": len(packets) + 1,
             "rowid": rowid,
-            "time_s": round_float(row_time),
+            "time_s": row_time if exact_packet_times else round_float(row_time),
             "delta_ms_from_previous": (
                 round_float((row_time - previous_time) * 1000.0, 3)
                 if previous_time is not None
@@ -2104,7 +2109,9 @@ def decode_packets(
     return packets
 
 
-def load_analysis(db_path: Path, time_range: TimeRange | None = None) -> dict[str, Any]:
+def load_analysis(
+    db_path: Path, time_range: TimeRange | None = None, *, exact_packet_times: bool = False
+) -> dict[str, Any]:
     conn = connect_read_only(db_path)
     try:
         tables = {
@@ -2118,7 +2125,7 @@ def load_analysis(db_path: Path, time_range: TimeRange | None = None) -> dict[st
                 "pd_chart": table_count_in_time_range(conn, "pd_chart", time_range),
                 "pd_table": table_count_in_time_range(conn, "pd_table", time_range),
             }
-        packets = decode_packets(conn, time_range)
+        packets = decode_packets(conn, time_range, exact_packet_times=exact_packet_times)
         last_packet_time = packets[-1]["time_s"] if packets else None
         first_packet_time = packets[0]["time_s"] if packets else None
         packet_messages: dict[str, int] = {}
@@ -2574,7 +2581,10 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"Database not found: {db_path}")
     if args.chart_max_points < 8:
         raise SystemExit("--chart-max-points must be at least 8.")
-    time_range = normalize_time_range(args.start_time_s, args.end_time_s)
+    try:
+        time_range = normalize_time_range(args.start_time_s, args.end_time_s)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     json_kwargs = {
         "ensure_ascii": False,
         "indent": 2 if args.pretty_json else None,
